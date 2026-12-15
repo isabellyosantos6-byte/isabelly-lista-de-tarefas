@@ -121,6 +121,8 @@ const NAV_ITEMS = [
   { id: "challenges", label: "Desafios", icon: "✧" },
   { id: "focus", label: "Foco", icon: "◷" },
   { id: "achievements", label: "Conquistas", icon: "◇" },
+  { id: "diary", label: "Diário", icon: "✎" },
+  { id: "stats", label: "Estatísticas", icon: "▤" },
 ];
 
 const ALL_CHALLENGE_IDS = new Set(
@@ -138,6 +140,9 @@ let today = dateKey(new Date());
 let activePage = "home";
 let selectedDate = today;
 let visibleMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+let visibleWeekStart = startOfWeek(today);
+let calendarView = "month";
+let journalDate = today;
 let taskSearch = "";
 let taskFilter = "all";
 let challengeSearch = "";
@@ -165,6 +170,12 @@ function parseDate(key) {
 function addDays(key, amount) {
   const date = parseDate(key);
   date.setDate(date.getDate() + amount);
+  return dateKey(date);
+}
+
+function startOfWeek(key) {
+  const date = parseDate(key);
+  date.setDate(date.getDate() - ((date.getDay() + 6) % 7));
   return dateKey(date);
 }
 
@@ -201,6 +212,8 @@ function emptyState() {
     habits: [],
     challenges: [],
     missionsByDate: {},
+    journalByDate: {},
+    theme: "light",
     focus: {
       mode: "focus",
       remaining: FOCUS_SECONDS,
@@ -224,8 +237,13 @@ function normalizeState(saved) {
         id: String(task.id || makeId()),
         title: task.title.slice(0, 200),
         dueDate: typeof task.dueDate === "string" && isDateKey(task.dueDate) ? task.dueDate : "",
+        dueTime: isTime(task.dueTime) ? task.dueTime : "",
         completed: task.completed === true,
         createdAt: typeof task.createdAt === "string" ? task.createdAt : new Date().toISOString(),
+        completedAt:
+          typeof task.completedAt === "string" && Number.isFinite(Date.parse(task.completedAt))
+            ? task.completedAt
+            : "",
       }));
   }
 
@@ -243,6 +261,7 @@ function normalizeState(saved) {
         id: String(event.id || makeId()),
         title: event.title.slice(0, 120),
         date: event.date,
+        time: isTime(event.time) ? event.time : "",
         type: ["compromisso", "prova", "aniversário", "evento"].includes(event.type)
           ? event.type
           : "compromisso",
@@ -273,6 +292,16 @@ function normalizeState(saved) {
     }
   }
 
+  if (saved.journalByDate && typeof saved.journalByDate === "object") {
+    for (const [key, entry] of Object.entries(saved.journalByDate)) {
+      if (isDateKey(key) && typeof entry === "string") {
+        result.journalByDate[key] = entry.slice(0, 10000);
+      }
+    }
+  }
+
+  result.theme = saved.theme === "dark" ? "dark" : "light";
+
   if (saved.focus && typeof saved.focus === "object") {
     result.focus = {
       mode: saved.focus.mode === "break" ? "break" : "focus",
@@ -295,6 +324,10 @@ function normalizeState(saved) {
 
 function isDateKey(value) {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function isTime(value) {
+  return typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
 function loadState() {
@@ -453,6 +486,8 @@ function getPageHeading() {
     challenges: ["ESCOLHA UMA E VÁ", "Desafios para você"],
     focus: ["UM MOMENTO DE CADA VEZ", "Hora de focar"],
     achievements: ["CADA CONQUISTA CONTA", "Minhas conquistas"],
+    diary: ["UM ESPAÇO SÓ SEU", "Meu diário"],
+    stats: ["CADA PASSO TAMBÉM CONTA", "Minhas estatísticas"],
   };
   return headings[activePage] ?? headings.home;
 }
@@ -638,7 +673,7 @@ function renderTaskItems() {
                 aria-pressed="${task.completed}">${task.completed ? "✓" : ""}</button>
               <div class="personal-task-copy">
                 <span class="personal-task-title">${escapeHtml(task.title)}</span>
-                <small>${task.dueDate ? `Prazo: ${escapeHtml(formatShortDate(task.dueDate))}` : "Sem prazo definido"}</small>
+                <small>${task.dueDate ? `Prazo: ${escapeHtml(formatShortDate(task.dueDate))}` : "Sem prazo definido"}${task.dueTime ? ` · ${escapeHtml(task.dueTime)}` : ""}</small>
               </div>
               <div class="task-actions">
                 <button type="button" class="icon-button" data-action="edit-task" data-id="${escapeHtml(task.id)}" aria-label="Editar ${escapeHtml(task.title)}">✎</button>
@@ -668,6 +703,10 @@ function renderTasksPage() {
           <label class="field field-date">
             <span>Prazo <small>(opcional)</small></span>
             <input id="personal-task-date" name="dueDate" type="date" value="${escapeHtml(taskBeingEdited?.dueDate ?? "")}" />
+          </label>
+          <label class="field field-time">
+            <span>Horário <small>(opcional)</small></span>
+            <input id="personal-task-time" name="dueTime" type="time" value="${escapeHtml(taskBeingEdited?.dueTime ?? "")}" />
           </label>
           <div class="form-actions">
             <button type="submit" class="button button-primary">${taskBeingEdited ? "Salvar alterações" : "Adicionar tarefa"}</button>
@@ -720,63 +759,71 @@ function getCalendarItems(key) {
   return { events, tasks };
 }
 
-function renderCalendarPage() {
-  const monthName = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" }).format(visibleMonth);
-  const firstDay = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), 1);
-  const mondayOffset = (firstDay.getDay() + 6) % 7;
-  const gridStart = new Date(firstDay);
-  gridStart.setDate(firstDay.getDate() - mondayOffset);
-  const weekdayNames = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
-  const dayCells = Array.from({ length: 42 }, (_, index) => {
-    const date = new Date(gridStart);
-    date.setDate(gridStart.getDate() + index);
-    const key = dateKey(date);
-    const { events, tasks } = getCalendarItems(key);
-    const isCurrentMonth = date.getMonth() === visibleMonth.getMonth();
-    return `
-      <button type="button" class="calendar-day${isCurrentMonth ? "" : " is-outside"}${key === selectedDate ? " is-selected" : ""}${key === today ? " is-today" : ""}"
-        data-action="select-date" data-date="${key}" aria-label="${escapeHtml(formatLongDate(key))}${events.length + tasks.length ? `, ${events.length + tasks.length} itens` : ""}"
-        aria-pressed="${key === selectedDate}">
-        <span class="calendar-day-number">${date.getDate()}</span>
-        ${events.length + tasks.length ? `<span class="calendar-dots" aria-hidden="true">${events.length ? '<i class="event-dot"></i>' : ""}${tasks.length ? '<i class="task-agenda-dot"></i>' : ""}</span>` : ""}
-      </button>
-    `;
-  }).join("");
-  const selectedItems = getCalendarItems(selectedDate);
-  const selectedTaskItems = selectedItems.tasks.map(
-    (task) => `<li class="agenda-item"><span class="agenda-dot task-agenda-dot"></span><span>${escapeHtml(task.title)}</span><small>tarefa${task.completed ? " · concluída" : ""}</small></li>`,
-  );
-  const selectedEventItems = selectedItems.events.map(
-    (event) =>     `<li class="agenda-item"><span class="agenda-dot event-dot"></span><span>${escapeHtml(event.title)}</span><small>${escapeHtml(event.type)}</small><button type="button" class="icon-button" data-action="edit-event" data-id="${escapeHtml(event.id)}" aria-label="Editar ${escapeHtml(event.title)}">✎</button><button type="button" class="icon-button danger" data-action="delete-event" data-id="${escapeHtml(event.id)}" aria-label="Excluir ${escapeHtml(event.title)}">×</button></li>`,
-  );
+function getAgendaItems(key) {
+  const { events, tasks } = getCalendarItems(key);
+  return [
+    ...events.map((event) => ({ ...event, itemType: "event", itemTime: event.time })),
+    ...tasks.map((task) => ({ ...task, itemType: "task", itemTime: task.dueTime })),
+  ].sort((a, b) => {
+    if (a.itemTime && b.itemTime) return a.itemTime.localeCompare(b.itemTime);
+    if (a.itemTime) return -1;
+    if (b.itemTime) return 1;
+    return a.title.localeCompare(b.title, "pt-BR");
+  });
+}
+
+function renderCalendarTabs() {
+  return `
+    <div class="calendar-view-switch" role="group" aria-label="Visualização do calendário">
+      ${[
+        ["month", "Mês"],
+        ["week", "Semana"],
+        ["day", "Dia"],
+      ].map(([view, label]) => `<button type="button" class="${calendarView === view ? "is-active" : ""}" data-action="calendar-view" data-view="${view}" aria-pressed="${calendarView === view}">${label}</button>`).join("")}
+    </div>
+  `;
+}
+
+function renderCalendarNavigation(title, previousAction, nextAction) {
+  return `
+    <div class="calendar-toolbar">
+      <div><p class="eyebrow">${calendarView === "month" ? "VISÃO DO MÊS" : calendarView === "week" ? "AGENDA SEMANAL" : "AGENDA DO DIA"}</p><h2>${escapeHtml(title)}</h2></div>
+      <div class="calendar-nav">
+        <button type="button" class="icon-button" data-action="${previousAction}" aria-label="Período anterior">‹</button>
+        <button type="button" class="button button-light today-button" data-action="calendar-today">Hoje</button>
+        <button type="button" class="icon-button" data-action="${nextAction}" aria-label="Próximo período">›</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderAgendaPanel() {
   const eventBeingEdited = state.events.find((event) => event.id === editingEventId);
+  const agendaItems = getAgendaItems(selectedDate);
+  const agendaRows = agendaItems.map((item) => {
+    const isEvent = item.itemType === "event";
+    const subtitle = isEvent
+      ? item.type
+      : `Tarefa${item.completed ? " · concluída" : ""}`;
+    return `
+      <li class="agenda-item${!isEvent && item.completed ? " is-completed" : ""}">
+        <span class="agenda-dot ${isEvent ? "event-dot" : "task-agenda-dot"}"></span>
+        <span class="agenda-item-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(subtitle)}</small></span>
+        <time>${escapeHtml(item.itemTime || "—")}</time>
+        ${isEvent ? `<button type="button" class="icon-button" data-action="edit-event" data-id="${escapeHtml(item.id)}" aria-label="Editar ${escapeHtml(item.title)}">✎</button><button type="button" class="icon-button danger" data-action="delete-event" data-id="${escapeHtml(item.id)}" aria-label="Excluir ${escapeHtml(item.title)}">×</button>` : ""}
+      </li>
+    `;
+  });
 
   return `
-    <div class="calendar-layout">
-      <section class="panel calendar-panel">
-        <div class="calendar-toolbar">
-          <div><p class="eyebrow">VISÃO DO MÊS</p><h2>${escapeHtml(monthName)}</h2></div>
-          <div class="calendar-nav">
-            <button type="button" class="icon-button" data-action="calendar-prev" aria-label="Mês anterior">‹</button>
-            <button type="button" class="button button-light today-button" data-action="calendar-today">Hoje</button>
-            <button type="button" class="icon-button" data-action="calendar-next" aria-label="Próximo mês">›</button>
-          </div>
-        </div>
-        <div class="calendar-grid" role="grid" aria-label="${escapeHtml(monthName)}">
-          ${weekdayNames.map((day) => `<div class="calendar-weekday" role="columnheader">${day}</div>`).join("")}
-          ${dayCells}
-        </div>
-        <div class="calendar-legend"><span><i class="event-dot"></i> compromissos</span><span><i class="task-agenda-dot"></i> tarefas com prazo</span></div>
-      </section>
-
-      <aside class="panel agenda-panel">
+    <aside class="panel agenda-panel">
         <div class="panel-heading">
           <div><p class="eyebrow">SEU DIA</p><h2>${escapeHtml(formatLongDate(selectedDate))}</h2></div>
           <span class="soft-icon" aria-hidden="true">☼</span>
         </div>
         ${
-          selectedEventItems.length || selectedTaskItems.length
-            ? `<ul class="agenda-list">${selectedEventItems.join("")}${selectedTaskItems.join("")}</ul>`
+          agendaRows.length
+            ? `<ul class="agenda-list">${agendaRows.join("")}</ul>`
             : `<div class="empty-state compact"><span aria-hidden="true">🌼</span><p>Nenhum compromisso neste dia.</p></div>`
         }
         <form id="event-form" class="event-form">
@@ -785,6 +832,9 @@ function renderCalendarPage() {
             placeholder="Ex.: consulta, prova, aniversário" value="${escapeHtml(eventBeingEdited?.title ?? "")}" /></label>
           <div class="event-form-row">
             <label class="field"><span>Data</span><input id="event-date" name="date" type="date" required value="${escapeHtml(eventBeingEdited?.date ?? selectedDate)}" /></label>
+            <label class="field"><span>Horário <small>(opcional)</small></span><input id="event-time" name="time" type="time" value="${escapeHtml(eventBeingEdited?.time ?? "")}" /></label>
+          </div>
+          <div class="event-form-row">
             <label class="field"><span>Tipo</span><select id="event-type" name="type">
               ${["compromisso", "prova", "aniversário", "evento"].map((type) => `<option value="${type}"${(eventBeingEdited?.type ?? "compromisso") === type ? " selected" : ""}>${type[0].toLocaleUpperCase("pt-BR") + type.slice(1)}</option>`).join("")}
             </select></label>
@@ -794,7 +844,95 @@ function renderCalendarPage() {
             ${eventBeingEdited ? `<button type="button" class="button button-light" data-action="cancel-event-edit">Cancelar</button>` : ""}
           </div>
         </form>
-      </aside>
+    </aside>
+  `;
+}
+
+function renderCalendarPage() {
+  const monthName = new Intl.DateTimeFormat("pt-BR", { month: "long", year: "numeric" }).format(visibleMonth);
+  const weekEnd = addDays(visibleWeekStart, 6);
+  const weekTitle = `${formatShortDate(visibleWeekStart)} — ${formatShortDate(weekEnd)}`;
+  const dayTitle = formatLongDate(selectedDate);
+  const weekdayNames = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
+
+  if (calendarView === "month") {
+    const firstDay = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), 1);
+    const mondayOffset = (firstDay.getDay() + 6) % 7;
+    const gridStart = new Date(firstDay);
+    gridStart.setDate(firstDay.getDate() - mondayOffset);
+    const dayCells = Array.from({ length: 42 }, (_, index) => {
+      const date = new Date(gridStart);
+      date.setDate(gridStart.getDate() + index);
+      const key = dateKey(date);
+      const { events, tasks } = getCalendarItems(key);
+      const isCurrentMonth = date.getMonth() === visibleMonth.getMonth();
+      return `
+        <button type="button" class="calendar-day${isCurrentMonth ? "" : " is-outside"}${key === selectedDate ? " is-selected" : ""}${key === today ? " is-today" : ""}"
+          data-action="select-date" data-date="${key}" aria-label="${escapeHtml(formatLongDate(key))}${events.length + tasks.length ? `, ${events.length + tasks.length} itens` : ""}"
+          aria-pressed="${key === selectedDate}">
+          <span class="calendar-day-number">${date.getDate()}</span>
+          ${events.length + tasks.length ? `<span class="calendar-dots" aria-hidden="true">${events.length ? '<i class="event-dot"></i>' : ""}${tasks.length ? '<i class="task-agenda-dot"></i>' : ""}</span>` : ""}
+        </button>
+      `;
+    }).join("");
+
+    return `
+      <div class="calendar-layout">
+        <section class="panel calendar-panel">
+          ${renderCalendarNavigation(monthName, "calendar-prev", "calendar-next")}
+          ${renderCalendarTabs()}
+          <div class="calendar-grid" role="grid" aria-label="${escapeHtml(monthName)}">
+            ${weekdayNames.map((day) => `<div class="calendar-weekday" role="columnheader">${day}</div>`).join("")}
+            ${dayCells}
+          </div>
+          <div class="calendar-legend"><span><i class="event-dot"></i> compromissos</span><span><i class="task-agenda-dot"></i> tarefas com prazo</span></div>
+        </section>
+        ${renderAgendaPanel()}
+      </div>
+    `;
+  }
+
+  if (calendarView === "week") {
+    const days = Array.from({ length: 7 }, (_, index) => addDays(visibleWeekStart, index));
+    const weekDays = days.map((key) => {
+      const date = parseDate(key);
+      const entries = getAgendaItems(key);
+      return `
+        <section class="week-day${key === today ? " is-today" : ""}${key === selectedDate ? " is-selected" : ""}">
+          <button type="button" class="week-day-heading" data-action="select-date" data-date="${key}" aria-pressed="${key === selectedDate}">
+            <span>${new Intl.DateTimeFormat("pt-BR", { weekday: "short" }).format(date).replace(".", "")}</span>
+            <strong>${date.getDate()}</strong>
+          </button>
+          ${entries.length ? `<ul class="week-day-list">${entries.map((item) => `
+            <li class="week-agenda-item${item.itemType === "event" ? " is-event" : " is-task"}${item.completed ? " is-completed" : ""}">
+              <time>${escapeHtml(item.itemTime || "—")}</time>
+              <span>${escapeHtml(item.title)}</span>
+            </li>`).join("")}</ul>` : `<p class="week-day-empty">Sem itens</p>`}
+        </section>
+      `;
+    }).join("");
+
+    return `
+      <div class="calendar-layout week-calendar-layout">
+        <section class="panel week-calendar-panel">
+          ${renderCalendarNavigation(weekTitle, "week-prev", "week-next")}
+          ${renderCalendarTabs()}
+          <div class="week-agenda-grid" aria-label="Agenda semanal">${weekDays}</div>
+          <div class="calendar-legend"><span><i class="event-dot"></i> compromissos</span><span><i class="task-agenda-dot"></i> tarefas</span></div>
+        </section>
+        ${renderAgendaPanel()}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="calendar-layout calendar-day-layout">
+      <section class="panel calendar-panel calendar-day-toolbar">
+        ${renderCalendarNavigation(dayTitle, "day-prev", "day-next")}
+        ${renderCalendarTabs()}
+        <p class="muted small">A agenda combina compromissos e tarefas com prazo, organizados pelo horário.</p>
+      </section>
+      ${renderAgendaPanel()}
     </div>
   `;
 }
@@ -818,6 +956,12 @@ function renderHabitsPage() {
     date.setDate(weekStart.getDate() + index);
     return dateKey(date);
   });
+  const completedCheckIns = state.habits.reduce(
+    (total, habit) => total + weekDays.filter((key) => habit.logs.includes(key)).length,
+    0,
+  );
+  const totalCheckIns = state.habits.length * weekDays.length;
+  const weeklyProgress = totalCheckIns ? Math.round((completedCheckIns / totalCheckIns) * 100) : 0;
   return `
     <div class="page-stack">
       <section class="panel habit-create-panel">
@@ -836,12 +980,30 @@ function renderHabitsPage() {
           <div><p class="eyebrow">SEUS PEQUENOS RITUAIS</p><h2>Esta semana</h2></div>
           <span class="count-pill">${state.habits.length} ${state.habits.length === 1 ? "hábito" : "hábitos"}</span>
         </div>
+        <div class="habit-week-summary">
+          <div class="habit-week-summary-copy">
+            <strong>${state.habits.length ? `${completedCheckIns}/${totalCheckIns}` : "Comece por um hábito"}</strong>
+            <span>${state.habits.length ? "registros da semana" : "e acompanhe seu progresso"}</span>
+          </div>
+          <div class="habit-progress-track" role="progressbar" aria-label="Progresso geral dos hábitos nesta semana" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${weeklyProgress}">
+            <span style="width:${weeklyProgress}%"></span>
+          </div>
+          <strong class="habit-week-percent">${weeklyProgress}%</strong>
+        </div>
         <div class="habit-week-labels"><span>Hábito</span>${weekDays.map((key) => `<span>${new Intl.DateTimeFormat("pt-BR", { weekday: "short" }).format(parseDate(key)).replace(".", "")}<small>${parseDate(key).getDate()}</small></span>`).join("")}<span>Sequência</span><span></span></div>
         ${
           state.habits.length
             ? `<ul class="habit-list">${state.habits.map((habit) => `
               <li class="habit-row">
-                <span class="habit-name">${escapeHtml(habit.title)}</span>
+                <div class="habit-copy">
+                  <span class="habit-name">${escapeHtml(habit.title)}</span>
+                  <div class="habit-progress-copy">
+                    <div class="habit-progress-track" role="progressbar" aria-label="Progresso semanal de ${escapeHtml(habit.title)}" aria-valuemin="0" aria-valuemax="7" aria-valuenow="${weekDays.filter((key) => habit.logs.includes(key)).length}">
+                      <span style="width:${(weekDays.filter((key) => habit.logs.includes(key)).length / 7) * 100}%"></span>
+                    </div>
+                    <small>${weekDays.filter((key) => habit.logs.includes(key)).length}/7</small>
+                  </div>
+                </div>
                 ${weekDays.map((key) => {
                   const done = habit.logs.includes(key);
                   return `<button type="button" class="habit-day${done ? " is-done" : ""}${key === today ? " is-today" : ""}"
@@ -1036,6 +1198,143 @@ function renderAchievementsPage() {
   `;
 }
 
+function getWeeklyStats() {
+  const weekDays = Array.from({ length: 7 }, (_, index) => addDays(startOfWeek(today), index));
+  const weekDaySet = new Set(weekDays);
+  const tasksCompleted = state.tasks.filter(
+    (task) => task.completedAt && weekDaySet.has(task.completedAt.slice(0, 10)),
+  );
+  const tasksInScope = state.tasks.filter((task) => {
+    const createdDate = task.createdAt.slice(0, 10);
+    const completedDate = task.completedAt.slice(0, 10);
+    return (
+      weekDaySet.has(createdDate) ||
+      weekDaySet.has(task.dueDate) ||
+      weekDaySet.has(completedDate)
+    );
+  });
+  return {
+    tasksCompleted,
+    tasksInScope,
+    completionRate: tasksInScope.length
+      ? Math.round((tasksCompleted.length / tasksInScope.length) * 100)
+      : 0,
+  };
+}
+
+function renderDiaryPage() {
+  const entry = state.journalByDate[journalDate] ?? "";
+  return `
+    <div class="page-stack">
+      <section class="panel diary-panel">
+        <div class="panel-heading">
+          <div><p class="eyebrow">ESCREVA SEM PRESSA</p><h2>Como foi o seu dia?</h2></div>
+          <span class="soft-icon" aria-hidden="true">✎</span>
+        </div>
+        <form id="journal-form" class="journal-form">
+          <label class="field" for="journal-date"><span>Data do registro</span>
+            <input id="journal-date" name="date" type="date" value="${escapeHtml(journalDate)}" required />
+          </label>
+          <label class="field" for="journal-entry"><span>O que você gostaria de guardar?</span>
+            <textarea id="journal-entry" name="entry" maxlength="10000" rows="12" placeholder="Registre pensamentos, sentimentos, pequenas vitórias ou objetivos...">${escapeHtml(entry)}</textarea>
+          </label>
+          <div class="journal-footer">
+            <p class="storage-hint">Seu diário fica salvo somente neste navegador.</p>
+            <button type="submit" class="button button-primary">Salvar registro</button>
+          </div>
+        </form>
+      </section>
+      <section class="panel journal-history">
+        <div class="panel-heading">
+          <div><p class="eyebrow">SUAS MEMÓRIAS</p><h2>Registros anteriores</h2></div>
+          <span class="count-pill">${Object.keys(state.journalByDate).length} ${Object.keys(state.journalByDate).length === 1 ? "registro" : "registros"}</span>
+        </div>
+        ${
+          Object.keys(state.journalByDate).length
+            ? `<ul class="journal-entry-list">${Object.entries(state.journalByDate)
+                .sort(([a], [b]) => b.localeCompare(a))
+                .map(([key, text]) => `<li><button type="button" class="journal-entry-link" data-action="journal-date" data-date="${key}"><time>${escapeHtml(formatLongDate(key))}</time><span>${escapeHtml(text.replace(/\s+/g, " ").slice(0, 160))}${text.length > 160 ? "…" : ""}</span></button></li>`)
+                .join("")}</ul>`
+            : `<div class="empty-state compact"><span aria-hidden="true">🌿</span><p>Seu primeiro registro pode começar com uma frase.</p></div>`
+        }
+      </section>
+    </div>
+  `;
+}
+
+function renderStatsPage() {
+  const weekly = getWeeklyStats();
+  const monthPrefix = `${today.slice(0, 7)}-`;
+  const monthlyTasks = state.tasks.filter(
+    (task) => task.completedAt && task.completedAt.slice(0, 10).startsWith(monthPrefix),
+  );
+  const firstDay = new Date(`${monthPrefix}01T00:00:00`);
+  const daysInMonth = new Date(firstDay.getFullYear(), firstDay.getMonth() + 1, 0).getDate();
+  const firstWeekdayOffset = (firstDay.getDay() + 6) % 7;
+  const weekCount = Math.ceil((firstWeekdayOffset + daysInMonth) / 7);
+  const monthWeeks = Array.from({ length: weekCount }, (_, index) => {
+    const bucketStart = new Date(firstDay);
+    bucketStart.setDate(1 - firstWeekdayOffset + index * 7);
+    const bucketKeys = Array.from({ length: 7 }, (_, dayIndex) => {
+      const date = new Date(bucketStart);
+      date.setDate(bucketStart.getDate() + dayIndex);
+      return dateKey(date);
+    }).filter((key) => key.startsWith(monthPrefix));
+    const count = monthlyTasks.filter((task) => bucketKeys.includes(task.completedAt.slice(0, 10))).length;
+    return { label: `Sem. ${index + 1}`, count };
+  });
+  const maxMonthlyCount = Math.max(1, ...monthWeeks.map((week) => week.count));
+  const monthName = new Intl.DateTimeFormat("pt-BR", { month: "long" }).format(parseDate(today));
+
+  return `
+    <div class="page-stack">
+      <section class="stats-summary-grid">
+        <article class="panel stats-summary-card">
+          <p class="eyebrow">ESTA SEMANA</p>
+          <strong>${weekly.tasksCompleted.length}</strong>
+          <span>tarefas concluídas</span>
+        </article>
+        <article class="panel stats-summary-card">
+          <p class="eyebrow">RITMO DA SEMANA</p>
+          <strong>${weekly.completionRate}%</strong>
+          <span>taxa de conclusão</span>
+        </article>
+        <article class="panel stats-summary-card">
+          <p class="eyebrow">NESTE MÊS</p>
+          <strong>${monthlyTasks.length}</strong>
+          <span>tarefas concluídas</span>
+        </article>
+      </section>
+      <section class="panel monthly-evolution-panel">
+        <div class="panel-heading">
+          <div><p class="eyebrow">SEU CAMINHO, DIA APÓS DIA</p><h2>Evolução de ${escapeHtml(monthName)}</h2></div>
+          <span class="count-pill">${monthlyTasks.length} ${monthlyTasks.length === 1 ? "tarefa" : "tarefas"}</span>
+        </div>
+        <div class="monthly-evolution-chart" role="img" aria-label="Tarefas concluídas por semana em ${escapeHtml(monthName)}">
+          ${monthWeeks.map((week) => `
+            <div class="monthly-evolution-column">
+              <span class="monthly-evolution-count">${week.count}</span>
+              <div class="monthly-evolution-track"><span style="height:${week.count ? Math.max(8, (week.count / maxMonthlyCount) * 100) : 0}%"></span></div>
+              <span class="monthly-evolution-label">${week.label}</span>
+            </div>
+          `).join("")}
+        </div>
+        <p class="storage-hint">O gráfico considera a data em que cada tarefa foi concluída. Conclusões antigas sem data de registro não são estimadas.</p>
+      </section>
+      <section class="panel">
+        <div class="panel-heading"><div><p class="eyebrow">RESUMO DA SEMANA</p><h2>Seus próximos passos</h2></div></div>
+        <div class="stats-weekly-details">
+          <span>${weekly.tasksCompleted.length} concluídas</span>
+          <span>${weekly.tasksInScope.length} tarefas consideradas</span>
+          <div class="habit-progress-track" role="progressbar" aria-label="Taxa de conclusão da semana" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${weekly.completionRate}">
+            <span style="width:${weekly.completionRate}%"></span>
+          </div>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
 function renderContent() {
   if (activePage === "tasks") return renderTasksPage();
   if (activePage === "calendar") return renderCalendarPage();
@@ -1043,16 +1342,25 @@ function renderContent() {
   if (activePage === "challenges") return renderChallengesPage();
   if (activePage === "focus") return renderFocusPage();
   if (activePage === "achievements") return renderAchievementsPage();
+  if (activePage === "diary") return renderDiaryPage();
+  if (activePage === "stats") return renderStatsPage();
   return renderHome();
 }
 
 function renderApp() {
   const [eyebrow, title] = getPageHeading();
+  document.documentElement.dataset.theme = state.theme;
   app.innerHTML = `
     <div class="planner-layout">
       ${renderSidebar()}
       <div class="main-column">
-        <header class="topbar"><span class="topbar-date">${escapeHtml(formatLongDate(today))}</span><span class="topbar-profile"><span class="profile-avatar">I</span> Isabelly</span></header>
+        <header class="topbar">
+          <span class="topbar-date">${escapeHtml(formatLongDate(today))}</span>
+          <div class="topbar-actions">
+            <button type="button" class="theme-toggle" data-action="toggle-theme" aria-label="Ativar tema ${state.theme === "dark" ? "claro" : "escuro"}" aria-pressed="${state.theme === "dark"}">${state.theme === "dark" ? "☀" : "☾"}</button>
+            <span class="topbar-profile"><span class="profile-avatar">I</span> Isabelly</span>
+          </div>
+        </header>
         <main class="main-content">
           ${renderHeader()}
           ${activePage === "home" ? renderHome() : `<section class="page-content" aria-label="${escapeHtml(title)}">${renderContent()}</section>`}
@@ -1156,6 +1464,10 @@ app.addEventListener("change", (event) => {
     taskFilter = event.target.value;
     renderTaskItems();
   }
+  if (event.target.id === "journal-date") {
+    journalDate = isDateKey(event.target.value) ? event.target.value : today;
+    renderApp();
+  }
   if (event.target.matches('[data-action="toggle-challenge"]')) {
     const { id } = event.target.dataset;
     if (event.target.checked && !state.challenges.includes(id)) {
@@ -1187,7 +1499,10 @@ app.addEventListener("click", (event) => {
     toggleMission(id);
   } else if (action === "toggle-task") {
     const task = state.tasks.find((item) => item.id === id);
-    if (task) task.completed = !task.completed;
+    if (task) {
+      task.completed = !task.completed;
+      task.completedAt = task.completed ? new Date().toISOString() : "";
+    }
     saveState();
     renderApp();
   } else if (action === "edit-task") {
@@ -1208,14 +1523,32 @@ app.addEventListener("click", (event) => {
     selectedDate = button.dataset.date;
     const date = parseDate(selectedDate);
     visibleMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+    visibleWeekStart = startOfWeek(selectedDate);
     editingEventId = null;
     renderApp();
   } else if (action === "calendar-prev" || action === "calendar-next") {
     visibleMonth.setMonth(visibleMonth.getMonth() + (action === "calendar-prev" ? -1 : 1));
     renderApp();
+  } else if (action === "calendar-view") {
+    calendarView = button.dataset.view;
+    renderApp();
+  } else if (action === "week-prev" || action === "week-next") {
+    const direction = action === "week-prev" ? -7 : 7;
+    visibleWeekStart = addDays(visibleWeekStart, direction);
+    selectedDate = addDays(selectedDate, direction);
+    const date = parseDate(selectedDate);
+    visibleMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+    renderApp();
+  } else if (action === "day-prev" || action === "day-next") {
+    selectedDate = addDays(selectedDate, action === "day-prev" ? -1 : 1);
+    visibleWeekStart = startOfWeek(selectedDate);
+    const date = parseDate(selectedDate);
+    visibleMonth = new Date(date.getFullYear(), date.getMonth(), 1);
+    renderApp();
   } else if (action === "calendar-today") {
     selectedDate = today;
     visibleMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+    visibleWeekStart = startOfWeek(today);
     renderApp();
   } else if (action === "delete-event") {
     if (confirm("Excluir este compromisso da agenda?")) {
@@ -1240,6 +1573,14 @@ app.addEventListener("click", (event) => {
       saveState();
       renderApp();
     }
+  } else if (action === "journal-date") {
+    journalDate = button.dataset.date;
+    renderApp();
+    document.querySelector("#journal-entry")?.focus();
+  } else if (action === "toggle-theme") {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    saveState();
+    renderApp();
   } else if (action === "delete-habit") {
     if (confirm("Excluir este hábito e seus registros?")) {
       state.habits = state.habits.filter((habit) => habit.id !== id);
@@ -1267,11 +1608,19 @@ app.addEventListener("submit", async (event) => {
     const title = String(data.get("title") ?? "").trim();
     if (!title) return;
     const dueDate = String(data.get("dueDate") ?? "");
+    const dueTime = String(data.get("dueTime") ?? "");
+    if (dueTime && !dueDate) {
+      const dateInput = form.elements.namedItem("dueDate");
+      dateInput.setCustomValidity("Informe uma data para associar o horário.");
+      dateInput.reportValidity();
+      dateInput.setCustomValidity("");
+      return;
+    }
     if (editingTaskId) {
       const task = state.tasks.find((item) => item.id === editingTaskId);
-      if (task) Object.assign(task, { title, dueDate });
+      if (task) Object.assign(task, { title, dueDate, dueTime });
     } else {
-      state.tasks.unshift({ id: makeId(), title, dueDate, completed: false, createdAt: new Date().toISOString() });
+      state.tasks.unshift({ id: makeId(), title, dueDate, dueTime, completed: false, createdAt: new Date().toISOString(), completedAt: "" });
     }
     editingTaskId = null;
     taskSearch = "";
@@ -1282,17 +1631,31 @@ app.addEventListener("submit", async (event) => {
     const data = new FormData(form);
     const title = String(data.get("title") ?? "").trim();
     const date = String(data.get("date") ?? "");
+    const time = String(data.get("time") ?? "");
     const type = String(data.get("type") ?? "compromisso");
     if (!title || !isDateKey(date)) return;
     if (editingEventId) {
       const item = state.events.find((eventItem) => eventItem.id === editingEventId);
-      if (item) Object.assign(item, { title, date, type });
+      if (item) Object.assign(item, { title, date, time, type });
     } else {
-      state.events.push({ id: makeId(), title, date, type });
+      state.events.push({ id: makeId(), title, date, time, type });
     }
     selectedDate = date;
     visibleMonth = new Date(parseDate(date).getFullYear(), parseDate(date).getMonth(), 1);
     editingEventId = null;
+    saveState();
+    renderApp();
+  } else if (form.id === "journal-form") {
+    const data = new FormData(form);
+    const date = String(data.get("date") ?? "");
+    const entry = String(data.get("entry") ?? "").slice(0, 10000);
+    if (!isDateKey(date)) return;
+    journalDate = date;
+    if (entry.trim()) {
+      state.journalByDate[date] = entry;
+    } else {
+      delete state.journalByDate[date];
+    }
     saveState();
     renderApp();
   } else if (form.id === "habit-form") {

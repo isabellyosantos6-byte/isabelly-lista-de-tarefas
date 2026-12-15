@@ -2,6 +2,7 @@ import { supabase } from "./supabaseClient.js";
 
 const STORAGE_KEY = "isabelly-planner:v1";
 const LEGACY_STORAGE_KEY = "isabelly-lista:progress:v1";
+const GUEST_MIGRATION_KEY = "isabelly-planner:guest-migration";
 const FOCUS_SECONDS = 25 * 60;
 const BREAK_SECONDS = 5 * 60;
 
@@ -123,6 +124,7 @@ const NAV_ITEMS = [
   { id: "achievements", label: "Conquistas", icon: "◇" },
   { id: "diary", label: "Diário", icon: "✎" },
   { id: "stats", label: "Estatísticas", icon: "▤" },
+  { id: "profile", label: "Perfil", icon: "◎" },
 ];
 
 const ALL_CHALLENGE_IDS = new Set(
@@ -149,11 +151,28 @@ let challengeSearch = "";
 let editingTaskId = null;
 let editingEventId = null;
 let storageNotice = "";
-let sharedTasks = [];
-let sharedStatus = "Carregando a lista compartilhada...";
-let sharedBusy = false;
+let cloudNotice = "";
+let state = emptyState();
+let currentUser = null;
+let profile = null;
+let plannerReady = false;
+let authLoading = true;
+let authView = "landing";
+let authMessage = "";
+let authMessageType = "info";
+let authBusy = false;
+let passwordRecoveryMode = false;
+let authLoadError = "";
+let profileMessage = "";
+let profileMessageType = "success";
+let initializingUserId = null;
+let remoteSaveTimer = null;
+let remoteSaveQueue = Promise.resolve();
+let authListenerRegistered = false;
 
-const state = loadState();
+function accountStorageKey(userId) {
+  return `${STORAGE_KEY}:${userId}`;
+}
 
 function dateKey(date) {
   const year = date.getFullYear();
@@ -330,14 +349,14 @@ function isTime(value) {
   return typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
-function loadState() {
+function loadState(storageKey = STORAGE_KEY, includeLegacy = true) {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(storageKey);
     if (saved) {
       return normalizeState(JSON.parse(saved));
     }
 
-    const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+    const legacy = includeLegacy ? localStorage.getItem(LEGACY_STORAGE_KEY) : null;
     if (legacy) {
       const oldProgress = JSON.parse(legacy);
       if (!oldProgress || !Array.isArray(oldProgress.challenges) || !Array.isArray(oldProgress.missions)) {
@@ -359,14 +378,80 @@ function loadState() {
 }
 
 function saveState() {
+  let savedLocally = true;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const storageKey = currentUser ? accountStorageKey(currentUser.id) : STORAGE_KEY;
+    localStorage.setItem(storageKey, JSON.stringify(state));
     storageNotice = "";
-    return true;
   } catch (error) {
     storageNotice = `Não foi possível salvar neste navegador: ${error.message}`;
-    return false;
+    savedLocally = false;
   }
+  if (currentUser && plannerReady) scheduleRemoteSave();
+  return savedLocally;
+}
+
+function stateHasContent(value) {
+  return (
+    value.tasks.length > 0 ||
+    value.events.length > 0 ||
+    value.habits.length > 0 ||
+    value.challenges.length > 0 ||
+    Object.keys(value.missionsByDate).length > 0 ||
+    Object.keys(value.journalByDate).length > 0 ||
+    value.focus.sessions > 0 ||
+    value.focus.running ||
+    value.focus.mode !== "focus" ||
+    value.focus.remaining !== FOCUS_SECONDS ||
+    value.theme !== "light"
+  );
+}
+
+function scheduleRemoteSave() {
+  if (!currentUser || !plannerReady) return;
+  const userId = currentUser.id;
+  window.clearTimeout(remoteSaveTimer);
+  remoteSaveTimer = window.setTimeout(() => {
+    remoteSaveTimer = null;
+    const snapshot = JSON.parse(JSON.stringify(state));
+    void enqueueRemoteSave(userId, snapshot);
+  }, 500);
+}
+
+function enqueueRemoteSave(userId, snapshot) {
+  const save = async () => {
+    if (currentUser?.id !== userId) return;
+    try {
+      const { error } = await supabase
+        .from("user_planner_state")
+        .upsert(
+          { user_id: userId, state: snapshot, updated_at: new Date().toISOString() },
+          { onConflict: "user_id" },
+        );
+      if (error) throw error;
+      if (currentUser?.id === userId) {
+        const hadCloudNotice = Boolean(cloudNotice);
+        cloudNotice = "";
+        if (hadCloudNotice && plannerReady) renderApp();
+      }
+    } catch (error) {
+      if (currentUser?.id === userId) {
+        cloudNotice = `Não foi possível sincronizar seus dados: ${error.message}`;
+        if (plannerReady) renderApp();
+      }
+    }
+  };
+  remoteSaveQueue = remoteSaveQueue.then(save, save);
+  return remoteSaveQueue;
+}
+
+async function flushRemoteSave() {
+  if (currentUser && plannerReady) {
+    window.clearTimeout(remoteSaveTimer);
+    remoteSaveTimer = null;
+    await enqueueRemoteSave(currentUser.id, JSON.parse(JSON.stringify(state)));
+  }
+  await remoteSaveQueue;
 }
 
 function missionIdsForDate(key) {
@@ -477,6 +562,37 @@ function getDailyQuote() {
   return MOTIVATIONAL_QUOTES[dayOfYear % MOTIVATIONAL_QUOTES.length];
 }
 
+function getDisplayName() {
+  return (
+    profile?.full_name ||
+    currentUser?.user_metadata?.full_name ||
+    currentUser?.email?.split("@")[0] ||
+    "Pessoa"
+  );
+}
+
+function getFirstName() {
+  return getDisplayName().trim().split(/\s+/)[0] || "Pessoa";
+}
+
+function getAvatarUrl() {
+  const value = typeof profile?.avatar_url === "string" ? profile.avatar_url.trim() : "";
+  if (!value) return "";
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function renderAvatar() {
+  const avatarUrl = getAvatarUrl();
+  return avatarUrl
+    ? `<img class="profile-avatar" src="${escapeHtml(avatarUrl)}" alt="" />`
+    : `<span class="profile-avatar" aria-hidden="true">${escapeHtml(getFirstName().slice(0, 1).toLocaleUpperCase("pt-BR"))}</span>`;
+}
+
 function getPageHeading() {
   const headings = {
     home: ["UM PASSO DE CADA VEZ", "Seu cantinho de organização"],
@@ -488,6 +604,7 @@ function getPageHeading() {
     achievements: ["CADA CONQUISTA CONTA", "Minhas conquistas"],
     diary: ["UM ESPAÇO SÓ SEU", "Meu diário"],
     stats: ["CADA PASSO TAMBÉM CONTA", "Minhas estatísticas"],
+    profile: ["SEU ESPAÇO PESSOAL", "Meu perfil"],
   };
   return headings[activePage] ?? headings.home;
 }
@@ -517,6 +634,7 @@ function renderSidebar() {
         <p>Uma vida mais organizada, um passo de cada vez.</p>
       </div>
       <p class="sidebar-credit">Feito com carinho para você</p>
+      <button type="button" class="sidebar-logout" data-action="logout" ${authBusy ? "disabled" : ""}>Sair da conta</button>
     </aside>
   `;
 }
@@ -527,7 +645,7 @@ function renderHeader() {
       <section class="welcome-block">
         <div>
           <p class="eyebrow">HOJE É ${escapeHtml(formatLongDate(today).toLocaleUpperCase("pt-BR"))}</p>
-          <h1>${getGreeting()}, Isabelly!<br /><span>Vamos conquistar mais um dia?</span></h1>
+          <h1>${getGreeting()}, ${escapeHtml(getFirstName())}!<br /><span>Vamos conquistar mais um dia?</span></h1>
           <p class="welcome-quote">“${escapeHtml(getDailyQuote())}”</p>
         </div>
         <div class="welcome-illustration" aria-hidden="true">🌿</div>
@@ -731,23 +849,7 @@ function renderTasksPage() {
           </label>
         </div>
         <ul id="personal-task-list" class="personal-task-list"></ul>
-        <p class="storage-hint">Suas tarefas pessoais ficam salvas somente neste navegador.</p>
-      </section>
-
-      <section class="panel shared-panel">
-        <details>
-          <summary><span><span class="eyebrow">SUPABASE</span><strong>Lista compartilhada antiga</strong></span><span class="details-chevron">⌄</span></summary>
-          <p class="muted small">Esta lista continua compartilhada com quem visita o site. Para tarefas pessoais e editáveis, use a lista acima.</p>
-          <form id="shared-task-form" class="inline-form">
-            <label class="sr-only" for="shared-task-title">Nova tarefa compartilhada</label>
-            <input id="shared-task-title" name="title" maxlength="200" placeholder="Adicionar à lista compartilhada..." required />
-            <button class="button button-light" type="submit"${sharedBusy ? " disabled" : ""}>Adicionar</button>
-          </form>
-          <p class="form-status${sharedStatus.startsWith("Não foi") ? " is-error" : ""}" role="status">${escapeHtml(sharedStatus)}</p>
-          <ul class="shared-task-list">
-            ${sharedTasks.map((task) => `<li><span>${escapeHtml(task.title)}</span><time>${escapeHtml(formatShortDate(task.created_at.slice(0, 10)))}</time></li>`).join("")}
-          </ul>
-        </details>
+        <p class="storage-hint">Suas tarefas ficam salvas na sua conta e sincronizadas entre dispositivos.</p>
       </section>
     </div>
   `;
@@ -1016,7 +1118,7 @@ function renderHabitsPage() {
               </li>`).join("")}</ul>`
             : `<div class="empty-state"><span aria-hidden="true">🌿</span><p>Adicione um hábito pequeno e possível para começar.</p></div>`
         }
-        <p class="storage-hint">Toque em um dia para marcar ou corrigir seu registro. Os dados ficam neste navegador.</p>
+        <p class="storage-hint">Toque em um dia para marcar ou corrigir seu registro. Seus hábitos são privados na sua conta.</p>
       </section>
     </div>
   `;
@@ -1069,7 +1171,7 @@ function renderChallengesPage() {
           <input id="challenge-search" type="search" aria-label="Buscar desafios" placeholder="Buscar desafios..." value="${escapeHtml(challengeSearch)}" />
         </label>
         <div id="challenge-categories" class="challenge-categories"></div>
-        <p class="storage-hint">Marque os desafios concluídos. O progresso fica salvo neste navegador.</p>
+        <p class="storage-hint">Marque os desafios concluídos. Seu progresso fica salvo na sua conta.</p>
       </section>
     </div>
   `;
@@ -1193,7 +1295,7 @@ function renderAchievementsPage() {
         </div>
         <p class="muted small">${missionsToNext ? `${missionsToNext} missões para alcançar a medalha Lenda.` : "Você já conquistou a medalha Lenda!"}</p>
       </section>
-      <p class="storage-hint">Conquistas e níveis são calculados a partir das missões que você registra diariamente neste navegador.</p>
+      <p class="storage-hint">Conquistas e níveis são calculados a partir das missões que você registra na sua conta.</p>
     </div>
   `;
 }
@@ -1239,7 +1341,7 @@ function renderDiaryPage() {
             <textarea id="journal-entry" name="entry" maxlength="10000" rows="12" placeholder="Registre pensamentos, sentimentos, pequenas vitórias ou objetivos...">${escapeHtml(entry)}</textarea>
           </label>
           <div class="journal-footer">
-            <p class="storage-hint">Seu diário fica salvo somente neste navegador.</p>
+            <p class="storage-hint">Seu diário é privado e sincronizado na sua conta.</p>
             <button type="submit" class="button button-primary">Salvar registro</button>
           </div>
         </form>
@@ -1257,6 +1359,42 @@ function renderDiaryPage() {
                 .join("")}</ul>`
             : `<div class="empty-state compact"><span aria-hidden="true">🌿</span><p>Seu primeiro registro pode começar com uma frase.</p></div>`
         }
+      </section>
+    </div>
+  `;
+}
+
+function renderProfilePage() {
+  const createdAt = profile?.created_at
+    ? new Intl.DateTimeFormat("pt-BR", { dateStyle: "long" }).format(new Date(profile.created_at))
+    : "Data indisponível";
+  return `
+    <div class="page-stack">
+      <section class="panel profile-card">
+        <div class="panel-heading">
+          <div><p class="eyebrow">SUA CONTA</p><h2>Seus dados pessoais</h2></div>
+          ${renderAvatar()}
+        </div>
+        <form id="profile-form" class="profile-form">
+          <label class="field"><span>Nome completo</span>
+            <input id="profile-name" name="fullName" type="text" maxlength="120" autocomplete="name" required value="${escapeHtml(profile?.full_name ?? "")}" />
+          </label>
+          <label class="field"><span>E-mail</span>
+            <input type="email" value="${escapeHtml(currentUser?.email ?? "")}" readonly aria-readonly="true" />
+          </label>
+          <label class="field"><span>Foto de perfil <small>(URL segura opcional)</small></span>
+            <input id="profile-avatar-url" name="avatarUrl" type="url" inputmode="url" placeholder="https://..." value="${escapeHtml(profile?.avatar_url ?? "")}" />
+          </label>
+          <div class="profile-preferences">
+            <span class="field-label">Preferência de aparência</span>
+            <button type="button" class="button button-light" data-action="toggle-theme">Usar tema ${state.theme === "dark" ? "claro" : "escuro"}</button>
+          </div>
+          <p class="profile-created">Conta criada em ${escapeHtml(createdAt)}</p>
+          <div class="form-actions">
+            <button type="submit" class="button button-primary"${authBusy ? " disabled" : ""}>Salvar perfil</button>
+          </div>
+          <p class="form-status${profileMessageType === "error" ? " is-error" : ""}" role="status">${escapeHtml(profileMessage)}</p>
+        </form>
       </section>
     </div>
   `;
@@ -1335,6 +1473,483 @@ function renderStatsPage() {
   `;
 }
 
+function renderAuthPage() {
+  document.documentElement.dataset.theme = "light";
+  let content = "";
+
+  if (authLoading) {
+    content = `<div class="auth-loading" role="status"><span class="auth-spinner" aria-hidden="true"></span><p>Preparando seu espaço seguro...</p></div>`;
+  } else if (authLoadError) {
+    content = `
+      <div class="auth-form">
+        <p class="eyebrow">NÃO FOI POSSÍVEL ABRIR SEU PLANNER</p>
+        <h1>Seus dados continuam protegidos.</h1>
+        <p class="auth-description">${escapeHtml(authLoadError)}</p>
+        <div class="auth-actions">
+          <button type="button" class="button button-primary" data-action="retry-auth">Tentar novamente</button>
+          <button type="button" class="button button-light" data-action="logout">Sair da conta</button>
+        </div>
+      </div>
+    `;
+  } else if (passwordRecoveryMode || authView === "recovery") {
+    content = `
+      <form id="recovery-form" class="auth-form">
+        <p class="eyebrow">RECUPERAÇÃO SEGURA</p>
+        <h1>Crie uma nova senha.</h1>
+        <p class="auth-description">Escolha uma senha com pelo menos 8 caracteres.</p>
+        <label class="field"><span>Nova senha</span>
+          <input name="password" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        <label class="field"><span>Confirmar nova senha</span>
+          <input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        ${renderAuthMessage()}
+        <button type="submit" class="button button-primary" ${authBusy ? "disabled" : ""}>Salvar nova senha</button>
+        <button type="button" class="text-button auth-back-button" data-action="logout">Voltar para entrar</button>
+      </form>
+    `;
+  } else if (authView === "signin") {
+    content = `
+      <form id="signin-form" class="auth-form">
+        <p class="eyebrow">BEM-VINDA DE VOLTA</p>
+        <h1>Entre na sua conta.</h1>
+        <label class="field"><span>E-mail</span>
+          <input name="email" type="email" autocomplete="email" required />
+        </label>
+        <label class="field"><span>Senha</span>
+          <input name="password" type="password" autocomplete="current-password" required />
+        </label>
+        <button type="button" class="text-button auth-forgot-link" data-auth-view="forgot">Esqueci minha senha</button>
+        ${renderAuthMessage()}
+        <button type="submit" class="button button-primary" ${authBusy ? "disabled" : ""}>Entrar</button>
+        <p class="auth-switch">Ainda não tem uma conta? <button type="button" class="text-button" data-auth-view="signup">Criar gratuitamente</button></p>
+        <button type="button" class="text-button auth-back-button" data-auth-view="landing">← Voltar ao início</button>
+      </form>
+    `;
+  } else if (authView === "signup") {
+    content = `
+      <form id="signup-form" class="auth-form">
+        <p class="eyebrow">SEU PRÓXIMO PASSO COMEÇA AQUI</p>
+        <h1>Crie sua conta grátis.</h1>
+        <label class="field"><span>Nome completo</span>
+          <input name="fullName" type="text" maxlength="120" autocomplete="name" required />
+        </label>
+        <label class="field"><span>E-mail</span>
+          <input name="email" type="email" autocomplete="email" required />
+        </label>
+        <label class="field"><span>Senha</span>
+          <input name="password" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        <label class="field"><span>Confirmar senha</span>
+          <input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        <p class="auth-small-note">Sua senha é protegida pelo Supabase Auth e nunca é salva neste planner.</p>
+        ${renderAuthMessage()}
+        <button type="submit" class="button button-primary" ${authBusy ? "disabled" : ""}>Criar minha conta</button>
+        <p class="auth-switch">Já tem uma conta? <button type="button" class="text-button" data-auth-view="signin">Entrar</button></p>
+        <button type="button" class="text-button auth-back-button" data-auth-view="landing">← Voltar ao início</button>
+      </form>
+    `;
+  } else if (authView === "forgot") {
+    content = `
+      <form id="forgot-form" class="auth-form">
+        <p class="eyebrow">RECUPERE O ACESSO</p>
+        <h1>Vamos redefinir sua senha.</h1>
+        <p class="auth-description">Enviaremos um link seguro para o e-mail associado à sua conta.</p>
+        <label class="field"><span>E-mail</span>
+          <input name="email" type="email" autocomplete="email" required />
+        </label>
+        ${renderAuthMessage()}
+        <button type="submit" class="button button-primary" ${authBusy ? "disabled" : ""}>Enviar link de recuperação</button>
+        <button type="button" class="text-button auth-back-button" data-auth-view="signin">← Voltar para entrar</button>
+      </form>
+    `;
+  } else {
+    content = `
+      <section class="auth-landing">
+        <p class="eyebrow">UM PASSO DE CADA VEZ</p>
+        <h1>Organize sua vida.<br /><span>Evolua um passo de cada vez.</span></h1>
+        <p class="auth-description">Seu espaço pessoal para organizar tarefas, desenvolver hábitos, conquistar objetivos e acompanhar sua evolução.</p>
+        <div class="auth-landing-actions">
+          <button type="button" class="button button-primary" data-auth-view="signup">Começar gratuitamente</button>
+          <button type="button" class="button button-light" data-auth-view="signin">Entrar na minha conta</button>
+        </div>
+        <div class="auth-feature-pills"><span>✦ Planner pessoal</span><span>✿ Hábitos e desafios</span><span>◇ Conquistas</span></div>
+      </section>
+    `;
+  }
+
+  app.innerHTML = `
+    <main class="auth-page">
+      <div class="auth-decoration auth-decoration-one" aria-hidden="true">✿</div>
+      <div class="auth-decoration auth-decoration-two" aria-hidden="true">🌿</div>
+      <div class="auth-layout">
+        <a class="brand auth-brand" href="/" aria-label="Meu próximo passo, início">
+          <span class="brand-mark" aria-hidden="true">✿</span>
+          <span><strong>Meu próximo passo</strong><small>planner pessoal</small></span>
+        </a>
+        <section class="auth-card" aria-label="Acesso ao planner">
+          ${content}
+        </section>
+        <p class="auth-footer">Seus dados pessoais são privados e protegidos por sua conta. 🌿</p>
+      </div>
+    </main>
+  `;
+}
+
+function renderAuthMessage() {
+  return authMessage
+    ? `<p class="auth-message is-${authMessageType}" role="${authMessageType === "error" ? "alert" : "status"}">${escapeHtml(authMessage)}</p>`
+    : "";
+}
+
+function friendlyAuthError(error) {
+  const message = String(error?.message ?? "Ocorreu um erro inesperado.");
+  if (/invalid login credentials/i.test(message)) return "E-mail ou senha incorretos.";
+  if (/email not confirmed/i.test(message)) return "Confirme seu e-mail antes de entrar.";
+  if (/user already registered/i.test(message)) return "Este e-mail já possui uma conta. Tente entrar.";
+  if (/password should be at least/i.test(message)) return "A senha deve ter pelo menos 8 caracteres.";
+  if (/rate limit/i.test(message)) return "Muitas tentativas em pouco tempo. Aguarde e tente novamente.";
+  return message;
+}
+
+async function ensureProfile(user) {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("id, full_name, avatar_url, preferences, created_at")
+    .eq("id", user.id)
+    .maybeSingle();
+  if (error) throw error;
+  if (data) return data;
+
+  const metadataName = String(user.user_metadata?.full_name ?? "").trim();
+  const fallbackName = String(user.email ?? "").split("@")[0] || "Nova pessoa";
+  const { data: created, error: createError } = await supabase
+    .from("profiles")
+    .insert({
+      id: user.id,
+      full_name: (metadataName || fallbackName).slice(0, 120),
+      preferences: {},
+    })
+    .select("id, full_name, avatar_url, preferences, created_at")
+    .single();
+  if (createError) throw createError;
+  return created;
+}
+
+function loadAccountState(userId) {
+  const storedState = localStorage.getItem(accountStorageKey(userId));
+  if (storedState) return { state: normalizeState(JSON.parse(storedState)), migrationKey: null };
+
+  let initialState = emptyState();
+  const migrationKey = `${GUEST_MIGRATION_KEY}:${userId}`;
+  const migrationAlreadyHandled = localStorage.getItem(migrationKey) === "done";
+  const guestDataExists =
+    localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+  let migrationToMark = null;
+  if (!migrationAlreadyHandled && guestDataExists) {
+    const guestState = loadState(STORAGE_KEY, true);
+    if (storageNotice) throw new Error(storageNotice);
+    if (stateHasContent(guestState)) {
+      const shouldMigrate = confirm(
+        "Encontramos dados de um planner usado antes da criação da conta. Deseja importá-los para esta conta? Essa cópia será privada e não apaga os dados deste navegador.",
+      );
+      if (shouldMigrate) initialState = guestState;
+    }
+    migrationToMark = migrationKey;
+  }
+  return { state: initialState, migrationKey: migrationToMark };
+}
+
+async function initializeUser(user) {
+  if (currentUser?.id === user.id && plannerReady) {
+    renderApp();
+    return;
+  }
+  if (initializingUserId === user.id) return;
+  if (currentUser && currentUser.id !== user.id && plannerReady) {
+    await flushRemoteSave();
+  }
+
+  initializingUserId = user.id;
+  currentUser = user;
+  plannerReady = false;
+  storageNotice = "";
+  cloudNotice = "";
+  authLoading = true;
+  authLoadError = "";
+  renderAuthPage();
+
+  try {
+    const loadedProfile = await ensureProfile(user);
+    const { data: plannerRow, error: plannerError } = await supabase
+      .from("user_planner_state")
+      .select("state")
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (plannerError) throw plannerError;
+
+    profile = loadedProfile;
+    if (plannerRow) {
+      state = normalizeState(plannerRow.state);
+    } else {
+      const localAccount = loadAccountState(user.id);
+      state = localAccount.state;
+      if (profile.preferences?.theme === "dark" || profile.preferences?.theme === "light") {
+        state.theme = profile.preferences.theme === "dark" ? "dark" : "light";
+      }
+      const { error: saveError } = await supabase
+        .from("user_planner_state")
+        .upsert(
+          { user_id: user.id, state, updated_at: new Date().toISOString() },
+          { onConflict: "user_id" },
+        );
+      if (saveError) throw saveError;
+      if (localAccount.migrationKey) {
+        try {
+          localStorage.setItem(localAccount.migrationKey, "done");
+        } catch (error) {
+          storageNotice = `Os dados foram sincronizados, mas não foi possível registrar a importação neste navegador: ${error.message}`;
+        }
+      }
+    }
+
+    try {
+      localStorage.setItem(accountStorageKey(user.id), JSON.stringify(state));
+    } catch (error) {
+      storageNotice = `Não foi possível guardar uma cópia neste navegador: ${error.message}`;
+    }
+    if (currentUser?.id !== user.id) return;
+    activePage = "home";
+    plannerReady = true;
+    authLoading = false;
+    authLoadError = "";
+    authMessage = "";
+    profileMessage = "";
+    renderApp();
+    if (state.focus.running && state.focus.remaining === 0) finishTimerPhase();
+  } catch (error) {
+    if (currentUser?.id === user.id) {
+      plannerReady = false;
+      authLoading = false;
+      authLoadError = `Não foi possível carregar sua conta e seus dados: ${error.message}`;
+      renderAuthPage();
+    }
+  } finally {
+    if (initializingUserId === user.id) initializingUserId = null;
+  }
+}
+
+async function bootAuth() {
+  const urlHash = new URLSearchParams(window.location.hash.slice(1));
+  if (urlHash.get("type") === "recovery") {
+    passwordRecoveryMode = true;
+    authView = "recovery";
+  }
+
+  if (!authListenerRegistered) {
+    supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "PASSWORD_RECOVERY") {
+        currentUser = session?.user ?? null;
+        passwordRecoveryMode = true;
+        authView = "recovery";
+        authLoading = false;
+        authMessage = "";
+        renderAuthPage();
+        return;
+      }
+      if (session?.user && !passwordRecoveryMode) {
+        window.setTimeout(() => void initializeUser(session.user), 0);
+      } else if (event === "SIGNED_OUT") {
+        window.clearTimeout(remoteSaveTimer);
+        remoteSaveTimer = null;
+        currentUser = null;
+        profile = null;
+        plannerReady = false;
+        authBusy = false;
+        state = emptyState();
+        activePage = "home";
+        passwordRecoveryMode = false;
+        authView = "landing";
+        authLoading = false;
+        renderAuthPage();
+      }
+    });
+    authListenerRegistered = true;
+  }
+
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) throw error;
+    if (data.session?.user) {
+      if (passwordRecoveryMode) {
+        currentUser = data.session.user;
+        authLoading = false;
+        renderAuthPage();
+      } else {
+        await initializeUser(data.session.user);
+      }
+    } else {
+      authLoading = false;
+      renderAuthPage();
+    }
+  } catch (error) {
+    authLoading = false;
+    authLoadError = `Não foi possível verificar sua sessão: ${error.message}`;
+    renderAuthPage();
+  }
+}
+
+async function logoutUser() {
+  authBusy = true;
+  authMessage = "";
+  renderApp();
+  try {
+    await flushRemoteSave();
+    if (cloudNotice) throw new Error(cloudNotice);
+    const { error } = await supabase.auth.signOut();
+    if (error) throw error;
+  } catch (error) {
+    authBusy = false;
+    storageNotice = `Não foi possível sair com segurança: ${error.message}`;
+    renderApp();
+  }
+}
+
+async function persistProfilePreferences(preferences) {
+  if (!currentUser || !profile) return;
+  try {
+    const { data, error } = await supabase
+      .from("profiles")
+      .update({ preferences, updated_at: new Date().toISOString() })
+      .eq("id", currentUser.id)
+      .select("id, full_name, avatar_url, preferences, created_at")
+      .single();
+    if (error) throw error;
+    profile = data;
+  } catch (error) {
+    profileMessageType = "error";
+    profileMessage = `Não foi possível salvar suas preferências: ${error.message}`;
+    if (activePage !== "profile") storageNotice = profileMessage;
+    renderApp();
+  }
+}
+
+async function handleAuthenticationForm(form) {
+  const data = new FormData(form);
+  authMessage = "";
+  authBusy = true;
+  renderAuthPage();
+
+  try {
+    if (form.id === "signup-form") {
+      const fullName = String(data.get("fullName") ?? "").trim();
+      const email = String(data.get("email") ?? "").trim();
+      const password = String(data.get("password") ?? "");
+      const confirmPassword = String(data.get("confirmPassword") ?? "");
+      if (!fullName) throw new Error("Informe seu nome completo.");
+      if (fullName.length > 120) throw new Error("O nome deve ter até 120 caracteres.");
+      if (password.length < 8) throw new Error("A senha deve ter pelo menos 8 caracteres.");
+      if (password !== confirmPassword) throw new Error("As senhas não coincidem.");
+
+      const { data: result, error } = await supabase.auth.signUp({
+        email,
+        password,
+        options: {
+          data: { full_name: fullName },
+          emailRedirectTo: window.location.origin,
+        },
+      });
+      if (error) throw error;
+      if (result.session && result.user) {
+        await initializeUser(result.user);
+      } else {
+        authView = "signin";
+        authMessageType = "success";
+        authMessage = "Conta criada. Verifique seu e-mail para confirmar o cadastro antes de entrar.";
+      }
+    } else if (form.id === "signin-form") {
+      const email = String(data.get("email") ?? "").trim();
+      const password = String(data.get("password") ?? "");
+      const { data: result, error } = await supabase.auth.signInWithPassword({ email, password });
+      if (error) throw error;
+      await initializeUser(result.user);
+    } else if (form.id === "forgot-form") {
+      const email = String(data.get("email") ?? "").trim();
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: window.location.origin,
+      });
+      if (error) throw error;
+      authMessageType = "success";
+      authMessage = "Se houver uma conta com esse e-mail, enviaremos um link seguro para redefinir a senha.";
+    } else if (form.id === "recovery-form") {
+      const password = String(data.get("password") ?? "");
+      const confirmPassword = String(data.get("confirmPassword") ?? "");
+      if (password.length < 8) throw new Error("A senha deve ter pelo menos 8 caracteres.");
+      if (password !== confirmPassword) throw new Error("As senhas não coincidem.");
+      const { data: result, error } = await supabase.auth.updateUser({ password });
+      if (error) throw error;
+      passwordRecoveryMode = false;
+      if (result.user) await initializeUser(result.user);
+    }
+  } catch (error) {
+    authMessageType = "error";
+    authMessage = friendlyAuthError(error);
+  } finally {
+    authBusy = false;
+    if (plannerReady) renderApp();
+    else renderAuthPage();
+  }
+}
+
+async function saveProfile(form) {
+  const data = new FormData(form);
+  const fullName = String(data.get("fullName") ?? "").trim();
+  const avatarUrl = String(data.get("avatarUrl") ?? "").trim();
+  if (!fullName) {
+    profileMessageType = "error";
+    profileMessage = "Informe seu nome completo.";
+    renderApp();
+    return;
+  }
+  if (avatarUrl) {
+    try {
+      if (new URL(avatarUrl).protocol !== "https:") throw new Error("Use um endereço HTTPS para a foto.");
+    } catch (error) {
+      profileMessageType = "error";
+      profileMessage = error.message || "Informe um endereço de foto válido.";
+      renderApp();
+      return;
+    }
+  }
+
+  authBusy = true;
+  profileMessage = "";
+  renderApp();
+  try {
+    const { data: updated, error } = await supabase
+      .from("profiles")
+      .update({
+        full_name: fullName.slice(0, 120),
+        avatar_url: avatarUrl || null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", currentUser.id)
+      .select("id, full_name, avatar_url, preferences, created_at")
+      .single();
+    if (error) throw error;
+    profile = updated;
+    profileMessageType = "success";
+    profileMessage = "Perfil atualizado.";
+  } catch (error) {
+    profileMessageType = "error";
+    profileMessage = `Não foi possível salvar o perfil: ${error.message}`;
+  } finally {
+    authBusy = false;
+    renderApp();
+  }
+}
+
 function renderContent() {
   if (activePage === "tasks") return renderTasksPage();
   if (activePage === "calendar") return renderCalendarPage();
@@ -1344,11 +1959,16 @@ function renderContent() {
   if (activePage === "achievements") return renderAchievementsPage();
   if (activePage === "diary") return renderDiaryPage();
   if (activePage === "stats") return renderStatsPage();
+  if (activePage === "profile") return renderProfilePage();
   return renderHome();
 }
 
 function renderApp() {
-  const [eyebrow, title] = getPageHeading();
+  if (!plannerReady) {
+    renderAuthPage();
+    return;
+  }
+  const [, title] = getPageHeading();
   document.documentElement.dataset.theme = state.theme;
   app.innerHTML = `
     <div class="planner-layout">
@@ -1358,13 +1978,13 @@ function renderApp() {
           <span class="topbar-date">${escapeHtml(formatLongDate(today))}</span>
           <div class="topbar-actions">
             <button type="button" class="theme-toggle" data-action="toggle-theme" aria-label="Ativar tema ${state.theme === "dark" ? "claro" : "escuro"}" aria-pressed="${state.theme === "dark"}">${state.theme === "dark" ? "☀" : "☾"}</button>
-            <span class="topbar-profile"><span class="profile-avatar">I</span> Isabelly</span>
+            <button type="button" class="topbar-profile" data-page="profile">${renderAvatar()} ${escapeHtml(getFirstName())}</button>
           </div>
         </header>
         <main class="main-content">
           ${renderHeader()}
           ${activePage === "home" ? renderHome() : `<section class="page-content" aria-label="${escapeHtml(title)}">${renderContent()}</section>`}
-          ${storageNotice ? `<p class="global-notice is-error" role="alert">${escapeHtml(storageNotice)}</p>` : ""}
+          ${storageNotice || cloudNotice ? `<p class="global-notice is-error" role="alert">${escapeHtml(storageNotice || cloudNotice)}</p>` : ""}
           <footer class="page-footer">Uma vida mais organizada, um passo de cada vez. <span aria-hidden="true">🌿</span></footer>
         </main>
       </div>
@@ -1426,26 +2046,10 @@ function tickTimer() {
   updateTimerDisplay();
 }
 
-async function loadSharedTasks() {
-  try {
-    const { data, error } = await supabase
-      .from("tasks")
-      .select("id, title, created_at")
-      .order("created_at", { ascending: false });
-    if (error) throw error;
-    sharedTasks = data ?? [];
-    sharedStatus = sharedTasks.length ? "" : "A lista compartilhada está vazia.";
-  } catch (error) {
-    sharedStatus = `Não foi possível carregar a lista compartilhada: ${error.message}`;
-  }
-  if (activePage === "tasks") renderApp();
-}
-
 function setActivePage(page) {
   if (!NAV_ITEMS.some((item) => item.id === page)) return;
   activePage = page;
   renderApp();
-  if (page === "tasks") loadSharedTasks();
 }
 
 app.addEventListener("input", (event) => {
@@ -1484,6 +2088,16 @@ app.addEventListener("change", (event) => {
 });
 
 app.addEventListener("click", (event) => {
+  const authViewButton = event.target.closest("[data-auth-view]");
+  if (authViewButton) {
+    authView = authViewButton.dataset.authView;
+    authMessage = "";
+    authMessageType = "info";
+    passwordRecoveryMode = authView === "recovery";
+    renderAuthPage();
+    return;
+  }
+
   const pageButton = event.target.closest("[data-page]");
   if (pageButton) {
     event.preventDefault();
@@ -1495,7 +2109,14 @@ app.addEventListener("click", (event) => {
   if (!button) return;
   const { action, id } = button.dataset;
 
-  if (action === "toggle-mission") {
+  if (action === "logout") {
+    void logoutUser();
+  } else if (action === "retry-auth") {
+    authLoadError = "";
+    authLoading = true;
+    renderAuthPage();
+    void bootAuth();
+  } else if (action === "toggle-mission") {
     toggleMission(id);
   } else if (action === "toggle-task") {
     const task = state.tasks.find((item) => item.id === id);
@@ -1580,6 +2201,7 @@ app.addEventListener("click", (event) => {
   } else if (action === "toggle-theme") {
     state.theme = state.theme === "dark" ? "light" : "dark";
     saveState();
+    void persistProfilePreferences({ ...(profile.preferences ?? {}), theme: state.theme });
     renderApp();
   } else if (action === "delete-habit") {
     if (confirm("Excluir este hábito e seus registros?")) {
@@ -1602,8 +2224,14 @@ app.addEventListener("click", (event) => {
 app.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = event.target;
+  if (["signup-form", "signin-form", "forgot-form", "recovery-form"].includes(form.id)) {
+    await handleAuthenticationForm(form);
+    return;
+  }
 
-  if (form.id === "personal-task-form") {
+  if (form.id === "profile-form") {
+    await saveProfile(form);
+  } else if (form.id === "personal-task-form") {
     const data = new FormData(form);
     const title = String(data.get("title") ?? "").trim();
     if (!title) return;
@@ -1665,32 +2293,10 @@ app.addEventListener("submit", async (event) => {
     state.habits.push({ id: makeId(), title, logs: [] });
     saveState();
     renderApp();
-  } else if (form.id === "shared-task-form") {
-    const data = new FormData(form);
-    const title = String(data.get("title") ?? "").trim();
-    if (!title) return;
-    sharedBusy = true;
-    sharedStatus = "Salvando tarefa compartilhada...";
-    renderApp();
-    try {
-      const { error } = await supabase.from("tasks").insert({ title });
-      if (error) throw error;
-      sharedStatus = "Tarefa adicionada à lista compartilhada.";
-      await loadSharedTasks();
-    } catch (error) {
-      sharedStatus = `Não foi possível salvar a tarefa: ${error.message}`;
-    } finally {
-      sharedBusy = false;
-      if (activePage === "tasks") renderApp();
-    }
   }
 });
 
-renderApp();
-loadSharedTasks();
-if (state.focus.running && state.focus.remaining === 0) {
-  finishTimerPhase();
-}
+void bootAuth();
 window.setInterval(() => {
   refreshToday();
   tickTimer();

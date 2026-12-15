@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f4ef" />
+    <title>Minha lista de tarefas</title>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="page-header">
+        <p class="eyebrow">UM PASSO DE CADA VEZ</p>
+        <h1>Minha lista<span>.</span></h1>
+        <p class="intro">Organize suas ideias e tire seus planos do papel.</p>
+      </header>
+
+      <section class="task-panel" aria-labelledby="tasks-heading">
+        <form id="task-form" class="task-form">
+          <label class="sr-only" for="task-title">Nova tarefa</label>
+          <input
+            id="task-title"
+            name="title"
+            type="text"
+            maxlength="200"
+            placeholder="O que você precisa fazer?"
+            autocomplete="off"
+            required
+          />
+          <button type="submit">Adicionar <span aria-hidden="true">+</span></button>
+        </form>
+
+        <div class="list-heading">
+          <h2 id="tasks-heading">Suas tarefas</h2>
+          <span id="task-count" class="task-count">0 tarefas</span>
+        </div>
+
+        <p id="status-message" class="status-message" role="status" aria-live="polite">
+          Carregando suas tarefas...
+        </p>
+        <ul id="task-list" class="task-list" aria-label="Lista de tarefas"></ul>
+      </section>
+
+      <footer>Pequenos passos também levam longe.</footer>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

@@ -1,0 +1,16 @@
+{
+  "name": "isabelly-lista-de-tarefas",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.100.0"
+  },
+  "devDependencies": {
+    "vite": "6.4.6"
+  }
+}

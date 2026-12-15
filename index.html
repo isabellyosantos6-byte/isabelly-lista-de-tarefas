@@ -4,17 +4,74 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#f5f4ef" />
-    <title>Minha lista de tarefas</title>
+    <title>Desafios e progresso pessoal</title>
   </head>
   <body>
     <main class="app-shell">
       <header class="page-header">
         <p class="eyebrow">UM PASSO DE CADA VEZ</p>
-        <h1>Minha lista<span>.</span></h1>
-        <p class="intro">Organize suas ideias e tire seus planos do papel.</p>
+        <h1>Meu próximo passo<span>.</span></h1>
+        <p class="intro">Ideias para sair da rotina, cuidar de você e chegar mais longe.</p>
       </header>
 
+      <section class="progress-panel" aria-labelledby="progress-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">CADA CONQUISTA CONTA</p>
+            <h2 id="progress-heading">Meu progresso <span aria-hidden="true">✨</span></h2>
+          </div>
+          <div class="progress-count">
+            <strong id="mission-count">0/5</strong>
+            <span>missões concluídas</span>
+          </div>
+        </div>
+
+        <div
+          class="progress-track"
+          role="progressbar"
+          aria-label="Missões concluídas"
+          aria-valuemin="0"
+          aria-valuemax="5"
+          aria-valuenow="0"
+          id="mission-progress"
+        >
+          <span id="mission-progress-fill"></span>
+        </div>
+        <div class="progress-summary">
+          <span id="xp-total">0 XP conquistados</span>
+          <span id="challenge-progress">0 desafios concluídos</span>
+        </div>
+
+        <p id="progress-status" class="progress-status" role="status" aria-live="polite"></p>
+        <ul id="mission-list" class="mission-list" aria-label="Missões de progresso"></ul>
+      </section>
+
+      <section class="challenge-panel" aria-labelledby="challenge-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">ESCOLHA UMA E VÁ</p>
+            <h2 id="challenge-heading">Desafios para você</h2>
+          </div>
+          <span id="challenge-total" class="task-count"></span>
+        </div>
+        <p class="section-description">
+          Marque os desafios que concluir. Suas escolhas ficam salvas somente neste navegador.
+        </p>
+        <div id="challenge-categories" class="challenge-categories"></div>
+      </section>
+
       <section class="task-panel" aria-labelledby="tasks-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">LISTA DO SUPABASE</p>
+            <h2 id="tasks-heading">Tarefas compartilhadas</h2>
+          </div>
+          <span id="task-count" class="task-count">0 tarefas</span>
+        </div>
+        <p class="section-description">
+          Esta lista fica no Supabase e pode ser vista por quem visitar o site.
+        </p>
+
         <form id="task-form" class="task-form">
           <label class="sr-only" for="task-title">Nova tarefa</label>
           <input
@@ -28,11 +85,6 @@
           />
           <button type="submit">Adicionar <span aria-hidden="true">+</span></button>
         </form>
-
-        <div class="list-heading">
-          <h2 id="tasks-heading">Suas tarefas</h2>
-          <span id="task-count" class="task-count">0 tarefas</span>
-        </div>
 
         <p id="status-message" class="status-message" role="status" aria-live="polite">
           Carregando suas tarefas...
